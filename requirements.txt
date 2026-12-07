@@ -1,1 +1,4 @@
-
+google-genai
+edge-tts
+requests
+pillow
