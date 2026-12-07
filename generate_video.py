@@ -142,8 +142,11 @@ def fetch_visual_or_card(pixabay_key: str, query: str, title_tr: str, out_img: P
 def render_video(img_path: Path, mp3_path: Path, srt_path: Path, duration: float, out_mp4: Path) -> None:
     srt_escaped = str(srt_path).replace("\\", "/").replace(":", "\\:")
     vf_filter = (
-        f"zoompan=z='min(zoom+0.0008,1.15)':d={max(1, int(duration * 30))}:s=1080x1920:fps=30,"
-        f"subtitles='{srt_escaped}':force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H000000,BorderStyle=3,Outline=2,Shadow=1,Alignment=2,MarginV=180'"
+        "scale=1200:2134:force_original_aspect_ratio=increase,"
+        "crop=1080:1920:x='(iw-ow)/2+30*sin(t*0.5)':y='(ih-oh)/2+50*cos(t*0.4)',"
+        "eq=contrast=1.08:brightness=-0.04:saturation=1.12,"
+        "fps=30,"
+        f"subtitles='{srt_escaped}':force_style='FontName=Arial,FontSize=11,PrimaryColour=&H00FFFFFF,BackColour=&H80000000,OutlineColour=&H00000000,BorderStyle=3,Outline=1,Shadow=1,Alignment=2,MarginL=70,MarginR=70,MarginV=190'"
     )
     cmd = [
         "ffmpeg",
@@ -159,7 +162,7 @@ def render_video(img_path: Path, mp3_path: Path, srt_path: Path, duration: float
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "veryfast",
         "-pix_fmt",
         "yuv420p",
         "-c:a",
