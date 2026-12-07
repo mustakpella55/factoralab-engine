@@ -136,11 +136,16 @@ def build_fallback_card(label: str, out_img: Path) -> Path:
 
 def prepare_scene_image(pixabay_key: str, query: str, fallback_label: str, idx: int) -> Path:
     out_img = SCENES_DIR / f"scene_{idx}.jpg"
-    queries_to_try = [query]
-    words = query.split()
-    if len(words) > 2:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FactoraLab/1.0"}
+
+    cleaned = re.sub(r"[^a-zA-Z0-9\s]", " ", query).strip()
+    words = [w for w in cleaned.split() if len(w) > 2]
+    queries_to_try = []
+    if words:
+        queries_to_try.append(" ".join(words[:3]))
         queries_to_try.append(" ".join(words[:2]))
-    queries_to_try.append("science light abstract")
+        queries_to_try.append(words[0])
+    queries_to_try.extend(["space stars", "science abstract", "technology light"])
 
     if pixabay_key:
         for q in queries_to_try:
@@ -151,37 +156,43 @@ def prepare_scene_image(pixabay_key: str, query: str, fallback_label: str, idx: 
                         "key": pixabay_key,
                         "q": q,
                         "image_type": "photo",
-                        "min_width": 800,
                         "safesearch": "true",
-                        "per_page": 6,
+                        "per_page": 10,
                     },
+                    headers=headers,
                     timeout=15,
                 )
                 resp.raise_for_status()
                 hits = resp.json().get("hits", [])
-                for hit in hits:
-                    img_url = hit.get("largeImageURL") or hit.get("webformatURL")
-                    if not img_url:
-                        continue
-                    raw_path = SCENES_DIR / f"raw_{idx}.jpg"
-                    img_bytes = requests.get(img_url, timeout=20).content
-                    raw_path.write_bytes(img_bytes)
+                if not hits:
+                    print(f"[INFO] Sahne {idx + 1} ('{q}') için Pixabay sonucu boş.")
+                    continue
 
-                    img = Image.open(raw_path).convert("RGB")
-                    # 1280x2276 tuvale pad'leyip ortalayarak dikey kesimde konu kaybını azaltır
-                    target_w, target_h = 1280, 2276
-                    scale = min(target_w / img.width, target_h / img.height)
-                    fitted = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+                hit = hits[idx % len(hits)]
+                img_url = hit.get("largeImageURL") or hit.get("webformatURL")
+                if not img_url:
+                    continue
 
-                    canvas = Image.new("RGB", (target_w, target_h), (10, 14, 24))
-                    paste_x = (target_w - fitted.width) // 2
-                    paste_y = (target_h - fitted.height) // 2
-                    canvas.paste(fitted, (paste_x, paste_y))
+                raw_path = SCENES_DIR / f"raw_{idx}.jpg"
+                img_resp = requests.get(img_url, headers=headers, timeout=20)
+                img_resp.raise_for_status()
+                raw_path.write_bytes(img_resp.content)
 
-                    overlay = Image.new("RGBA", (target_w, target_h), (8, 12, 22, 95))
-                    composed = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
-                    composed.save(out_img, quality=92)
-                    return out_img
+                img = Image.open(raw_path).convert("RGB")
+                target_w, target_h = 1280, 2276
+                scale = min(target_w / img.width, target_h / img.height)
+                fitted = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+
+                canvas = Image.new("RGB", (target_w, target_h), (10, 14, 24))
+                paste_x = (target_w - fitted.width) // 2
+                paste_y = (target_h - fitted.height) // 2
+                canvas.paste(fitted, (paste_x, paste_y))
+
+                overlay = Image.new("RGBA", (target_w, target_h), (8, 12, 22, 85))
+                composed = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+                composed.save(out_img, quality=92)
+                print(f"[OK] Sahne {idx + 1} görseli hazırlandı ('{q}').")
+                return out_img
             except Exception as exc:
                 print(f"[WARN] Sahne {idx + 1} ('{q}') görseli alınamadı: {exc}")
 
