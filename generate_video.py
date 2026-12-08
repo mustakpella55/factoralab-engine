@@ -1,12 +1,12 @@
 import asyncio
 import json
+import math
 import os
 import re
 import subprocess
 from pathlib import Path
 
 import edge_tts
-import requests
 from google import genai
 from PIL import Image, ImageDraw, ImageFont
 
@@ -17,42 +17,69 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 ASSETS_DIR.mkdir(exist_ok=True)
 SCENES_DIR.mkdir(exist_ok=True)
 
-SERIES_LIST = [
-    "60-Second Hidden Fact (surprising science, history, or everyday truth)",
-    "What If? (intriguing thought experiment with a vivid payoff)",
-    "Behind the Numbers (mind-bending statistics or real-world scale)",
-    "Mind Tricks (psychology and how the human brain reacts)",
+WIDTH = 1080
+HEIGHT = 1920
+SCENE_W = 1280
+SCENE_H = 2276
+
+JOKE_STYLES = [
+    "Klasik esnaf / mahalle fıkrası (sıcak, samimi, sürpriz final)",
+    "Absürt günlük hayat fıkrası (beklenmedik mantık tersköşesi)",
+    "Bilim, teknoloji veya tarih temalı mizahi fıkra",
+    "Akıllı cevap / hazırcevaplık fıkrası",
 ]
 
 
-def generate_script(gemini_key: str) -> dict:
+def load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        if bold
+        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def generate_joke_script(gemini_key: str) -> dict:
     client = genai.Client(api_key=gemini_key)
     prompt = f"""
-You are the creative director of FactoraLab (@factora2lab), a high-retention short-form video channel.
-Pick one engaging topic from these series:
-{json.dumps(SERIES_LIST, indent=2)}
+Sen mizah anlayışı güçlü, kısa dikey (9:16) videolar için Türkçe fıkra senaryoları yazan bir yönetmensin.
+Aşağıdaki tarzlardan birini seçip tamamen TÜRKÇE, akıcı, doğal ve sonunda güldüren bir fıkra yaz:
+{json.dumps(JOKE_STYLES, ensure_ascii=False, indent=2)}
 
-Rules:
-- Never talk about software setup, coding, or tutorials.
-- Make the English narration punchy, vivid, and around 75-95 words (~35-45 seconds spoken).
-- Provide 4 distinct visual scene queries ("scene_queries") that follow the story from start to finish. Each query must be 2-4 clean English keywords suitable for Pixabay photo search (e.g., "deep ocean bioluminescence", "ancient stone temple", "human brain neural network", "earth from orbit").
-- Break the Turkish subtitles ("tr_lines") into 8 to 12 short, natural, punchy lines (each around 2-5 words, max ~35 characters) that match the spoken story smoothly.
+Kurallar:
+- Tüm metinler (başlık, fıkra metni, sahne açıklamaları, altyazı satırları) %100 TÜRKÇE olsun.
+- Fıkra anlatımı yaklaşık 28-40 saniye sürecek şekilde (~65-90 kelime) akıcı ve konuşma diline uygun olsun.
+- Esprinin patladığı (punchline) kısımda ritmi yakalayacak kısa cümleler kullan.
+- Fıkrayı 4 görsel sahneye ("scenes") böl. Her sahnede:
+  * "mood": "curious" | "shocked" | "smug" | "laugh"
+  * "setting": "cafe" | "street" | "office" | "space_lab"
+  * "left_char_line": sol karakterin kısa tepki/replik baloncuğu (en fazla 4-5 kelime, boş olabilir)
+  * "right_char_line": sağ karakterin kısa tepki/replik baloncuğu (en fazla 4-5 kelime, boş olabilir)
+- "caption_lines": ekranda akacak kısa, vurgulu Türkçe altyazı satırları (8-12 satır, her satır en fazla 4-5 kelime).
 
-Return ONLY valid JSON with this exact structure:
+Sadece geçerli JSON döndür:
 {{
-  "series": "series name",
-  "title_en": "short catchy title",
-  "title_tr": "kısa çarpıcı Türkçe başlık",
-  "scene_queries": [
-    "scene 1 keywords",
-    "scene 2 keywords",
-    "scene 3 keywords",
-    "scene 4 keywords"
+  "baslik": "Kısa Çarpıcı Fıkra Başlığı",
+  "tarz": "Seçilen tarz",
+  "fikra_metni": "Fıkranın tam Türkçe anlatım metni...",
+  "scenes": [
+    {{
+      "mood": "curious",
+      "setting": "cafe",
+      "left_char_line": "Bak şu işe...",
+      "right_char_line": ""
+    }}
   ],
-  "en_narration": "Full spoken English script...",
-  "tr_lines": [
-    "Kısa Türkçe satır 1",
-    "Kısa Türkçe satır 2"
+  "caption_lines": [
+    "Kısa altyazı satırı 1",
+    "Kısa altyazı satırı 2"
   ]
 }}
 """
@@ -66,28 +93,195 @@ Return ONLY valid JSON with this exact structure:
         raise ValueError(f"Gemini JSON çıktısı ayrıştırılamadı: {raw[:300]}")
     data = json.loads(match.group(0))
 
-    queries = data.get("scene_queries") or []
-    queries = [q.strip() for q in queries if isinstance(q, str) and q.strip()]
-    fallback_queries = ["science laboratory light", "nature landscape dramatic", "abstract cosmos glow", "modern architecture night"]
-    while len(queries) < 4:
-        queries.append(fallback_queries[len(queries) % len(fallback_queries)])
-    data["scene_queries"] = queries[:4]
+    scenes = data.get("scenes") or []
+    defaults = [
+        {"mood": "curious", "setting": "cafe", "left_char_line": "Hadi ya?", "right_char_line": "Dinle bak..."},
+        {"mood": "smug", "setting": "street", "left_char_line": "Ben demiştim", "right_char_line": "Aga öyle değil"},
+        {"mood": "shocked", "setting": "office", "left_char_line": "Nasıl yani?!", "right_char_line": "Ciddiyim!"},
+        {"mood": "laugh", "setting": "cafe", "left_char_line": "İyiymiş bu!", "right_char_line": "Ahahaha!"},
+    ]
+    clean_scenes = []
+    for i in range(4):
+        base = defaults[i]
+        item = scenes[i] if i < len(scenes) and isinstance(scenes[i], dict) else {}
+        clean_scenes.append(
+            {
+                "mood": str(item.get("mood") or base["mood"]).strip().lower(),
+                "setting": str(item.get("setting") or base["setting"]).strip().lower(),
+                "left_char_line": str(item.get("left_char_line") or "").strip()[:28],
+                "right_char_line": str(item.get("right_char_line") or "").strip()[:28],
+            }
+        )
+    data["scenes"] = clean_scenes
 
-    lines = data.get("tr_lines") or []
+    lines = data.get("caption_lines") or []
     lines = [re.sub(r"\s+", " ", str(x)).strip() for x in lines if str(x).strip()]
     if not lines:
-        lines = [data.get("title_tr", "FactoraLab")]
-    data["tr_lines"] = lines
+        lines = [part.strip() for part in re.split(r"[.!?]+", data.get("fikra_metni", "")) if part.strip()]
+    data["caption_lines"] = lines
     return data
 
 
-async def make_voice_and_srt(en_text: str, tr_lines: list[str], mp3_path: Path, srt_path: Path) -> float:
-    communicate = edge_tts.Communicate(text=en_text, voice="en-US-GuyNeural", rate="+5%")
+def draw_character(
+    draw: ImageDraw.ImageDraw,
+    cx: int,
+    cy: int,
+    shirt_color: tuple[int, int, int],
+    hair_color: tuple[int, int, int],
+    mood: str,
+    flip: bool = False,
+) -> None:
+    outline = (20, 24, 34)
+    # Gövde
+    draw.rounded_rectangle(
+        [cx - 115, cy + 70, cx + 115, cy + 310],
+        radius=48,
+        fill=shirt_color,
+        outline=outline,
+        width=7,
+    )
+    # Boyun
+    draw.rectangle([cx - 32, cy + 35, cx + 32, cy + 85], fill=(246, 198, 162), outline=outline, width=6)
+    # Kafa
+    draw.ellipse([cx - 95, cy - 115, cx + 95, cy + 65], fill=(250, 206, 170), outline=outline, width=7)
+    # Saç
+    draw.pieslice([cx - 98, cy - 135, cx + 98, cy - 20], start=180, end=360, fill=hair_color, outline=outline, width=7)
+
+    dir_shift = -8 if flip else 8
+    # Gözler
+    for ex in (cx - 36 + dir_shift // 2, cx + 36 + dir_shift // 2):
+        draw.ellipse([ex - 20, cy - 42, ex + 20, cy - 2], fill=(255, 255, 255), outline=outline, width=5)
+        pupil_r = 12 if mood == "shocked" else 8
+        draw.ellipse(
+            [ex - pupil_r + dir_shift // 3, cy - 24 - pupil_r, ex + pupil_r + dir_shift // 3, cy - 24 + pupil_r],
+            fill=outline,
+        )
+
+    # Kaşlar
+    brow_y = cy - 62
+    if mood == "shocked":
+        draw.line([(cx - 56, brow_y - 12), (cx - 16, brow_y - 22)], fill=outline, width=7)
+        draw.line([(cx + 16, brow_y - 22), (cx + 56, brow_y - 12)], fill=outline, width=7)
+    elif mood == "smug":
+        draw.line([(cx - 56, brow_y - 4), (cx - 16, brow_y - 10)], fill=outline, width=7)
+        draw.line([(cx + 16, brow_y - 16), (cx + 56, brow_y - 4)], fill=outline, width=7)
+    else:
+        draw.line([(cx - 56, brow_y - 8), (cx - 16, brow_y - 12)], fill=outline, width=7)
+        draw.line([(cx + 16, brow_y - 12), (cx + 56, brow_y - 8)], fill=outline, width=7)
+
+    # Ağız
+    if mood == "laugh":
+        draw.pieslice([cx - 42, cy - 2, cx + 42, cy + 48], start=0, end=180, fill=(220, 55, 75), outline=outline, width=6)
+    elif mood == "shocked":
+        draw.ellipse([cx - 22, cy + 6, cx + 22, cy + 44], fill=(180, 45, 65), outline=outline, width=6)
+    elif mood == "smug":
+        draw.arc([cx - 35, cy + 8, cx + 35, cy + 36], start=10, end=170, fill=outline, width=6)
+    else:
+        draw.line([(cx - 26, cy + 24), (cx + 26, cy + 20)], fill=outline, width=6)
+
+
+def draw_speech_bubble(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    box: tuple[int, int, int, int],
+    tail_x: int,
+    tail_y: int,
+    font: ImageFont.ImageFont,
+) -> None:
+    if not text:
+        return
+    x1, y1, x2, y2 = box
+    outline = (24, 30, 44)
+    draw.rounded_rectangle([x1, y1, x2, y2], radius=28, fill=(255, 252, 240), outline=outline, width=6)
+    draw.polygon([(tail_x - 18, y2 - 2), (tail_x + 18, y2 - 2), (tail_x, tail_y)], fill=(255, 252, 240), outline=outline)
+    draw.line([(tail_x - 16, y2 - 2), (tail_x + 16, y2 - 2)], fill=(255, 252, 240), width=7)
+
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    tx = x1 + max(14, (x2 - x1 - tw) // 2)
+    ty = y1 + max(10, (y2 - y1 - th) // 2)
+    draw.text((tx, ty), text, fill=(18, 24, 38), font=font)
+
+
+def build_animated_scene_image(title: str, scene: dict, idx: int) -> Path:
+    out_img = SCENES_DIR / f"scene_{idx}.jpg"
+    setting = scene.get("setting", "cafe")
+    mood = scene.get("mood", "curious")
+
+    bg_palettes = {
+        "cafe": ((36, 26, 24), (74, 48, 38), (245, 178, 82)),
+        "street": ((20, 34, 54), (42, 74, 108), (94, 214, 196)),
+        "office": ((24, 28, 46), (52, 62, 98), (129, 140, 248)),
+        "space_lab": ((14, 18, 38), (34, 24, 68), (56, 189, 248)),
+    }
+    c_top, c_bot, accent = bg_palettes.get(setting, bg_palettes["cafe"])
+
+    img = Image.new("RGB", (SCENE_W, SCENE_H), c_top)
+    draw = ImageDraw.Draw(img)
+
+    # Yumuşak dikey gradyan bantları
+    steps = 16
+    for s in range(steps):
+        t = s / (steps - 1)
+        r = int(c_top[0] * (1 - t) + c_bot[0] * t)
+        g = int(c_top[1] * (1 - t) + c_bot[1] * t)
+        b = int(c_top[2] * (1 - t) + c_bot[2] * t)
+        y_start = int(s * SCENE_H / steps)
+        y_end = int((s + 1) * SCENE_H / steps)
+        draw.rectangle([0, y_start, SCENE_W, y_end], fill=(r, g, b))
+
+    # Arka plan dekoratif geometrik çizgiler / yıldız noktaları
+    for k in range(14):
+        angle = k * 0.45 + idx
+        px = int((SCENE_W * 0.5) + math.cos(angle) * (220 + (k % 4) * 95))
+        py = int((SCENE_H * 0.42) + math.sin(angle * 1.3) * (260 + (k % 3) * 110))
+        rad = 6 + (k % 3) * 5
+        draw.ellipse([px - rad, py - rad, px + rad, py + rad], fill=accent)
+
+    # Üst başlık rozeti
+    title_font = load_font(42, bold=True)
+    badge_font = load_font(28, bold=True)
+    bubble_font = load_font(34, bold=True)
+
+    draw.rounded_rectangle([90, 210, SCENE_W - 90, 350], radius=32, fill=(15, 20, 34), outline=accent, width=5)
+    draw.text((130, 230), f"SAHNE {idx + 1} • FIKRA KÖŞESİ", fill=accent, font=badge_font)
+    draw.text((130, 272), title[:34], fill=(248, 250, 252), font=title_font)
+
+    # İki karakter
+    left_y = 1120 + (25 if idx % 2 == 0 else -20)
+    right_y = 1135 + (-25 if idx % 2 == 0 else 20)
+    draw_character(draw, 390, left_y, (59, 130, 246), (45, 32, 24), mood, flip=False)
+    draw_character(draw, 890, right_y, (245, 158, 11), (30, 30, 36), "laugh" if mood == "shocked" else mood, flip=True)
+
+    # Konuşma balonları
+    draw_speech_bubble(
+        draw,
+        scene.get("left_char_line", ""),
+        (110, 740, 620, 860),
+        370,
+        920,
+        bubble_font,
+    )
+    draw_speech_bubble(
+        draw,
+        scene.get("right_char_line", ""),
+        (660, 620, 1170, 740),
+        900,
+        800,
+        bubble_font,
+    )
+
+    img.save(out_img, quality=92)
+    return out_img
+
+
+async def make_turkish_voice_and_srt(tr_text: str, caption_lines: list[str], mp3_path: Path, srt_path: Path) -> float:
+    communicate = edge_tts.Communicate(text=tr_text, voice="tr-TR-AhmetNeural", rate="+3%")
     word_events = []
 
-    stream = communicate.stream()
     mp3_bytes = bytearray()
-    async for chunk in stream:
+    async for chunk in communicate.stream():
         chunk_type = chunk.get("type")
         if chunk_type == "audio":
             mp3_bytes.extend(chunk["data"])
@@ -97,10 +291,10 @@ async def make_voice_and_srt(en_text: str, tr_lines: list[str], mp3_path: Path, 
     if mp3_bytes:
         mp3_path.write_bytes(bytes(mp3_bytes))
     else:
-        await edge_tts.Communicate(text=en_text, voice="en-US-GuyNeural", rate="+5%").save(str(mp3_path))
+        await edge_tts.Communicate(text=tr_text, voice="tr-TR-AhmetNeural", rate="+3%").save(str(mp3_path))
 
-    total_duration = (word_events[-1][0] + 0.7) if word_events else max(25.0, len(en_text.split()) * 0.42)
-    seg_dur = total_duration / max(1, len(tr_lines))
+    total_duration = (word_events[-1][0] + 0.7) if word_events else max(22.0, len(tr_text.split()) * 0.45)
+    seg_dur = total_duration / max(1, len(caption_lines))
 
     def fmt_srt_time(sec: float) -> str:
         ms = int(max(0, sec) * 1000)
@@ -111,7 +305,7 @@ async def make_voice_and_srt(en_text: str, tr_lines: list[str], mp3_path: Path, 
         return f"{h:02d}:{m:02d}:{s:02d},{rem:03d}"
 
     srt_chunks = []
-    for idx, line in enumerate(tr_lines):
+    for idx, line in enumerate(caption_lines):
         start_t = idx * seg_dur
         end_t = min(total_duration, (idx + 1) * seg_dur)
         srt_chunks.append(f"{idx + 1}\n{fmt_srt_time(start_t)} --> {fmt_srt_time(end_t)}\n{line}\n")
@@ -120,86 +314,7 @@ async def make_voice_and_srt(en_text: str, tr_lines: list[str], mp3_path: Path, 
     return total_duration
 
 
-def build_fallback_card(label: str, out_img: Path) -> Path:
-    card = Image.new("RGB", (1080, 1920), (12, 18, 32))
-    draw = ImageDraw.Draw(card)
-    draw.rectangle([64, 240, 1016, 1680], outline=(56, 189, 248), width=3)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
-    except Exception:
-        font = ImageFont.load_default()
-    draw.text((110, 320), "FACTORALAB", fill=(56, 189, 248), font=font)
-    draw.text((110, 420), label[:42], fill=(241, 245, 249), font=font)
-    card.save(out_img, quality=92)
-    return out_img
-
-
-def prepare_scene_image(pixabay_key: str, query: str, fallback_label: str, idx: int) -> Path:
-    out_img = SCENES_DIR / f"scene_{idx}.jpg"
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FactoraLab/1.0"}
-
-    cleaned = re.sub(r"[^a-zA-Z0-9\s]", " ", query).strip()
-    words = [w for w in cleaned.split() if len(w) > 2]
-    queries_to_try = []
-    if words:
-        queries_to_try.append(" ".join(words[:3]))
-        queries_to_try.append(" ".join(words[:2]))
-        queries_to_try.append(words[0])
-    queries_to_try.extend(["space stars", "science abstract", "technology light"])
-
-    if pixabay_key:
-        for q in queries_to_try:
-            try:
-                resp = requests.get(
-                    "https://pixabay.com/api/",
-                    params={
-                        "key": pixabay_key,
-                        "q": q,
-                        "image_type": "photo",
-                        "safesearch": "true",
-                        "per_page": 10,
-                    },
-                    headers=headers,
-                    timeout=15,
-                )
-                resp.raise_for_status()
-                hits = resp.json().get("hits", [])
-                if not hits:
-                    print(f"[INFO] Sahne {idx + 1} ('{q}') için Pixabay sonucu boş.")
-                    continue
-
-                hit = hits[idx % len(hits)]
-                img_url = hit.get("largeImageURL") or hit.get("webformatURL")
-                if not img_url:
-                    continue
-
-                raw_path = SCENES_DIR / f"raw_{idx}.jpg"
-                img_resp = requests.get(img_url, headers=headers, timeout=20)
-                img_resp.raise_for_status()
-                raw_path.write_bytes(img_resp.content)
-
-                img = Image.open(raw_path).convert("RGB")
-                target_w, target_h = 1280, 2276
-                scale = min(target_w / img.width, target_h / img.height)
-                fitted = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
-
-                canvas = Image.new("RGB", (target_w, target_h), (10, 14, 24))
-                paste_x = (target_w - fitted.width) // 2
-                paste_y = (target_h - fitted.height) // 2
-                canvas.paste(fitted, (paste_x, paste_y))
-
-                overlay = Image.new("RGBA", (target_w, target_h), (8, 12, 22, 85))
-                composed = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
-                composed.save(out_img, quality=92)
-                print(f"[OK] Sahne {idx + 1} görseli hazırlandı ('{q}').")
-                return out_img
-            except Exception as exc:
-                print(f"[WARN] Sahne {idx + 1} ('{q}') görseli alınamadı: {exc}")
-
-    return build_fallback_card(fallback_label, out_img)
-
-
-def render_video(scene_imgs: list[Path], mp3_path: Path, srt_path: Path, duration: float, out_mp4: Path) -> None:
+def render_animated_video(scene_imgs: list[Path], mp3_path: Path, srt_path: Path, duration: float, out_mp4: Path) -> None:
     num_scenes = max(1, len(scene_imgs))
     scene_dur = duration / num_scenes
     srt_escaped = str(srt_path).replace("\\", "/").replace(":", "\\:")
@@ -208,11 +323,11 @@ def render_video(scene_imgs: list[Path], mp3_path: Path, srt_path: Path, duratio
     for i, img_path in enumerate(scene_imgs):
         seg_dur = scene_dur if i < num_scenes - 1 else max(0.5, duration - scene_dur * (num_scenes - 1))
         seg_mp4 = SCENES_DIR / f"seg_{i}.mp4"
-        dx = 60 if i % 2 == 0 else -60
-        dy = 90 if i < 2 else -90
+        amp_x = 75 if i % 2 == 0 else -75
+        amp_y = 95 if i < 2 else -95
         vf_seg = (
-            f"scale=1280:2276,"
-            f"crop=1080:1920:x='(iw-ow)/2+{dx}*(t/{max(0.1, seg_dur):.2f}-0.5)':y='(ih-oh)/2+{dy}*(t/{max(0.1, seg_dur):.2f}-0.5)',"
+            f"scale={SCENE_W}:{SCENE_H},"
+            f"crop={WIDTH}:{HEIGHT}:x='(iw-ow)/2+{amp_x}*sin(t*1.2)':y='(ih-oh)/2+{amp_y}*cos(t*1.0)',"
             f"fps=30,format=yuv420p"
         )
         subprocess.run(
@@ -263,8 +378,8 @@ def render_video(scene_imgs: list[Path], mp3_path: Path, srt_path: Path, duratio
 
     style = (
         "PlayResX=1080,PlayResY=1920,"
-        "FontName=DejaVu Sans,FontSize=52,Bold=1,"
-        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H99000000,"
+        "FontName=DejaVu Sans,FontSize=54,Bold=1,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&HB0000000,"
         "BorderStyle=3,Outline=2,Shadow=0,Alignment=2,MarginL=72,MarginR=72,MarginV=230"
     )
     subprocess.run(
@@ -297,37 +412,35 @@ def render_video(scene_imgs: list[Path], mp3_path: Path, srt_path: Path, duratio
 
 async def main() -> None:
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
     if not gemini_key:
         raise RuntimeError("GEMINI_API_KEY ortam değişkeni bulunamadı.")
 
-    script = generate_script(gemini_key)
-    print("Üretilen konu:", script.get("title_en"), "|", script.get("title_tr"))
-    print("Sahne sorguları:", script.get("scene_queries"))
+    script = generate_joke_script(gemini_key)
+    print("Üretilen fıkra:", script.get("baslik"), "| Tarz:", script.get("tarz"))
 
     mp3_path = OUTPUT_DIR / "narration.mp3"
     srt_path = OUTPUT_DIR / "subtitles.srt"
     out_mp4 = OUTPUT_DIR / "factoralab_latest.mp4"
 
-    duration = await make_voice_and_srt(
-        script["en_narration"],
-        script["tr_lines"],
+    duration = await make_turkish_voice_and_srt(
+        script["fikra_metni"],
+        script["caption_lines"],
         mp3_path,
         srt_path,
     )
 
     scene_imgs = [
-        prepare_scene_image(pixabay_key, q, script.get("title_tr", "FactoraLab"), idx)
-        for idx, q in enumerate(script["scene_queries"])
+        build_animated_scene_image(script.get("baslik", "Fıkra Köşesi"), sc, idx)
+        for idx, sc in enumerate(script["scenes"])
     ]
     if scene_imgs:
         (OUTPUT_DIR / "background.jpg").write_bytes(scene_imgs[0].read_bytes())
 
-    render_video(scene_imgs, mp3_path, srt_path, duration, out_mp4)
+    render_animated_video(scene_imgs, mp3_path, srt_path, duration, out_mp4)
 
     meta_path = OUTPUT_DIR / "latest_meta.json"
     meta_path.write_text(json.dumps(script, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("Video hazır:", out_mp4)
+    print("Türkçe fıkra videosu hazır:", out_mp4)
 
 
 if __name__ == "__main__":
